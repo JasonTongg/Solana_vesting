@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use vesting::{ID as PROGRAM_ID, EmployeeAccount, VestingAccount};
+    use vesting::{EmployeeAccount, VestingAccount, ID as PROGRAM_ID};
 
     use anchor_lang::{
         prelude::{Clock, Pubkey},
@@ -20,7 +20,7 @@ mod tests {
     const LAMPORTS_PER_SOL: u64 = 1_000_000_000;
     const MINT_LEN: usize = 82;
     const COMPANY_NAME: &str = "TestCo";
-    const TOTAL_AMOUNT: u64 = 1_000_000; // 1 token at 6 decimals
+    const TOTAL_AMOUNT: u64 = 1_000_000;
 
     // ---- Core helpers ----
 
@@ -71,16 +71,16 @@ mod tests {
         Pubkey::find_program_address(&[company_name.as_bytes()], &PROGRAM_ID).0
     }
 
-    fn get_treasury_pda(company_name: &str) -> Pubkey {
+    fn get_treasury_pda(company_name: &str, vesting_account: &Pubkey) -> Pubkey {
         Pubkey::find_program_address(
-            &[b"vesting_treasury", company_name.as_bytes()],
+            &[b"treasury", company_name.as_bytes(), vesting_account.as_ref()],
             &PROGRAM_ID,
         ).0
     }
 
     fn get_employee_account_pda(beneficiary: &Pubkey, vesting_account: &Pubkey) -> Pubkey {
         Pubkey::find_program_address(
-            &[b"employee_vesting", beneficiary.as_ref(), vesting_account.as_ref()],
+            &[b"employee", beneficiary.as_ref(), vesting_account.as_ref()],
             &PROGRAM_ID,
         ).0
     }
@@ -112,8 +112,8 @@ mod tests {
         };
 
         let mut init_data = vec![20u8, decimals];
-        init_data.extend_from_slice(payer.pubkey().as_ref()); // mint authority = payer
-        init_data.extend_from_slice(&0u32.to_le_bytes());     // no freeze authority
+        init_data.extend_from_slice(payer.pubkey().as_ref());
+        init_data.extend_from_slice(&0u32.to_le_bytes());
         init_data.extend_from_slice(&[0u8; 32]);
         let init_ix = Instruction {
             program_id: TOKEN_PROGRAM_ID,
@@ -169,11 +169,10 @@ mod tests {
         out
     }
 
-    // discriminator from target/idl/vesting.json
     fn ix_create_vesting_account(signer: &Pubkey, mint: &Pubkey, company_name: &str) -> Instruction {
-        let discriminator: [u8; 8] = [186, 196, 129, 92, 145, 85, 206, 253];
+        let discriminator: [u8; 8] = [129, 178, 2, 13, 217, 172, 230, 218];
         let vesting_account = get_vesting_account_pda(company_name);
-        let treasury = get_treasury_pda(company_name);
+        let treasury = get_treasury_pda(company_name, &vesting_account);
 
         let mut data = discriminator.to_vec();
         data.extend_from_slice(&serialize_string(company_name));
@@ -187,7 +186,6 @@ mod tests {
                 AccountMeta::new(treasury, false),
                 AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
                 AccountMeta::new_readonly(TOKEN_PROGRAM_ID, false),
-                AccountMeta::new_readonly(ASSOCIATED_TOKEN_PROGRAM_ID, false),
             ],
             data,
         }
@@ -199,9 +197,9 @@ mod tests {
         vesting_account: &Pubkey,
         company_name: &str,
         start_time: i64,
+        cliff_time: i64,
         end_time: i64,
         total_amount: u64,
-        cliff_time: i64,
     ) -> Instruction {
         let discriminator: [u8; 8] = [94, 118, 255, 19, 171, 159, 58, 107];
         let employee_account = get_employee_account_pda(beneficiary, vesting_account);
@@ -209,9 +207,9 @@ mod tests {
         let mut data = discriminator.to_vec();
         data.extend_from_slice(&serialize_string(company_name));
         data.extend_from_slice(&start_time.to_le_bytes());
+        data.extend_from_slice(&cliff_time.to_le_bytes());
         data.extend_from_slice(&end_time.to_le_bytes());
         data.extend_from_slice(&total_amount.to_le_bytes());
-        data.extend_from_slice(&cliff_time.to_le_bytes());
 
         Instruction {
             program_id: PROGRAM_ID,
@@ -226,34 +224,30 @@ mod tests {
         }
     }
 
-    fn ix_claim_tokens(
+    fn ix_claim_vested_tokens(
         beneficiary: &Pubkey,
-        vesting_account: &Pubkey,
         mint: &Pubkey,
+        vesting_account: &Pubkey,
         treasury: &Pubkey,
-        company_name: &str,
     ) -> Instruction {
-        let discriminator: [u8; 8] = [108, 216, 210, 231, 0, 212, 42, 64];
+        let discriminator: [u8; 8] = [165, 219, 11, 0, 187, 52, 142, 199];
         let employee_account = get_employee_account_pda(beneficiary, vesting_account);
-        let employee_token_account = get_ata(beneficiary, mint);
-
-        let mut data = discriminator.to_vec();
-        data.extend_from_slice(&serialize_string(company_name));
+        let beneficiary_token_account = get_ata(beneficiary, mint);
 
         Instruction {
             program_id: PROGRAM_ID,
             accounts: vec![
                 AccountMeta::new(*beneficiary, true),
-                AccountMeta::new(employee_account, false),
-                AccountMeta::new(*vesting_account, false),
                 AccountMeta::new_readonly(*mint, false),
+                AccountMeta::new_readonly(*vesting_account, false),
+                AccountMeta::new(employee_account, false),
                 AccountMeta::new(*treasury, false),
-                AccountMeta::new(employee_token_account, false),
+                AccountMeta::new(beneficiary_token_account, false),
                 AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
                 AccountMeta::new_readonly(TOKEN_PROGRAM_ID, false),
                 AccountMeta::new_readonly(ASSOCIATED_TOKEN_PROGRAM_ID, false),
             ],
-            data,
+            data: discriminator.to_vec(),
         }
     }
 
@@ -265,14 +259,14 @@ mod tests {
         let mint = create_mint(&mut svm, &owner, 6);
 
         let ix = ix_create_vesting_account(&owner.pubkey(), &mint.pubkey(), COMPANY_NAME);
-        assert!(send_tx(&mut svm, &owner, ix), "create_vestng_account failed");
+        assert!(send_tx(&mut svm, &owner, ix), "create_vesting_account failed");
 
         let vesting_pda = get_vesting_account_pda(COMPANY_NAME);
         let state = read_vesting_account(&svm, &vesting_pda);
         assert_eq!(state.owner, owner.pubkey());
         assert_eq!(state.mint, mint.pubkey());
         assert_eq!(state.company_name, COMPANY_NAME);
-        assert_eq!(state.treasury_token_account, get_treasury_pda(COMPANY_NAME));
+        assert_eq!(state.treasury_token_account, get_treasury_pda(COMPANY_NAME, &vesting_pda));
     }
 
     #[test]
@@ -290,9 +284,9 @@ mod tests {
             &vesting_pda,
             COMPANY_NAME,
             1_000,
+            2_000,
             10_000,
             TOTAL_AMOUNT,
-            2_000,
         );
         assert!(send_tx(&mut svm, &owner, ix), "create_employee_account failed");
 
@@ -301,10 +295,10 @@ mod tests {
         assert_eq!(state.beneficiary, beneficiary.pubkey());
         assert_eq!(state.vesting_account, vesting_pda);
         assert_eq!(state.total_amount, TOTAL_AMOUNT);
-        assert_eq!(state.total_withdraw, 0);
+        assert_eq!(state.total_withdrawn, 0);
         assert_eq!(state.start_time, 1_000);
-        assert_eq!(state.end_time, 10_000);
         assert_eq!(state.cliff_time, 2_000);
+        assert_eq!(state.end_time, 10_000);
     }
 
     #[test]
@@ -312,89 +306,7 @@ mod tests {
         let (mut svm, owner, beneficiary) = setup();
         let mint = create_mint(&mut svm, &owner, 6);
         let vesting_pda = get_vesting_account_pda(COMPANY_NAME);
-        let treasury = get_treasury_pda(COMPANY_NAME);
-
-        let ix = ix_create_vesting_account(&owner.pubkey(), &mint.pubkey(), COMPANY_NAME);
-        assert!(send_tx(&mut svm, &owner, ix));
-        mint_to(&mut svm, &owner, &mint.pubkey(), &treasury, TOTAL_AMOUNT);
-
-        let ix = ix_create_employee_account(
-            &owner.pubkey(),
-            &beneficiary.pubkey(),
-            &vesting_pda,
-            COMPANY_NAME,
-            1_000,    // start
-            10_000,   // end
-            TOTAL_AMOUNT,
-            2_000,    // cliff
-        );
-        assert!(send_tx(&mut svm, &owner, ix));
-
-        set_clock(&mut svm, 15_000); // past end_time
-
-        let ix = ix_claim_tokens(
-            &beneficiary.pubkey(),
-            &vesting_pda,
-            &mint.pubkey(),
-            &treasury,
-            COMPANY_NAME,
-        );
-        assert!(send_tx(&mut svm, &beneficiary, ix), "claim_tokens failed");
-
-        let employee_ata = get_ata(&beneficiary.pubkey(), &mint.pubkey());
-        assert_eq!(get_token_balance(&svm, &employee_ata), TOTAL_AMOUNT);
-
-        let employee_pda = get_employee_account_pda(&beneficiary.pubkey(), &vesting_pda);
-        let state = read_employee_account(&svm, &employee_pda);
-        assert_eq!(state.total_withdraw, TOTAL_AMOUNT);
-    }
-
-    #[test]
-    fn test_claim_tokens_partial_vest() {
-        let (mut svm, owner, beneficiary) = setup();
-        let mint = create_mint(&mut svm, &owner, 6);
-        let vesting_pda = get_vesting_account_pda(COMPANY_NAME);
-        let treasury = get_treasury_pda(COMPANY_NAME);
-
-        let ix = ix_create_vesting_account(&owner.pubkey(), &mint.pubkey(), COMPANY_NAME);
-        assert!(send_tx(&mut svm, &owner, ix));
-        mint_to(&mut svm, &owner, &mint.pubkey(), &treasury, TOTAL_AMOUNT);
-
-        // cliff=0, start=0, end=10_000 — 50% vested at t=5_000
-        let ix = ix_create_employee_account(
-            &owner.pubkey(),
-            &beneficiary.pubkey(),
-            &vesting_pda,
-            COMPANY_NAME,
-            0,
-            10_000,
-            TOTAL_AMOUNT,
-            0,
-        );
-        assert!(send_tx(&mut svm, &owner, ix));
-
-        set_clock(&mut svm, 5_000); // halfway through vesting
-
-        let ix = ix_claim_tokens(
-            &beneficiary.pubkey(),
-            &vesting_pda,
-            &mint.pubkey(),
-            &treasury,
-            COMPANY_NAME,
-        );
-        assert!(send_tx(&mut svm, &beneficiary, ix), "partial claim failed");
-
-        let employee_ata = get_ata(&beneficiary.pubkey(), &mint.pubkey());
-        // 5_000 / 10_000 * 1_000_000 = 500_000
-        assert_eq!(get_token_balance(&svm, &employee_ata), 500_000);
-    }
-
-    #[test]
-    fn test_claim_tokens_before_cliff() {
-        let (mut svm, owner, beneficiary) = setup();
-        let mint = create_mint(&mut svm, &owner, 6);
-        let vesting_pda = get_vesting_account_pda(COMPANY_NAME);
-        let treasury = get_treasury_pda(COMPANY_NAME);
+        let treasury = get_treasury_pda(COMPANY_NAME, &vesting_pda);
 
         let ix = ix_create_vesting_account(&owner.pubkey(), &mint.pubkey(), COMPANY_NAME);
         assert!(send_tx(&mut svm, &owner, ix));
@@ -406,22 +318,100 @@ mod tests {
             &vesting_pda,
             COMPANY_NAME,
             1_000,
+            2_000,
             10_000,
             TOTAL_AMOUNT,
+        );
+        assert!(send_tx(&mut svm, &owner, ix));
+
+        set_clock(&mut svm, 15_000); // past end_time
+
+        let ix = ix_claim_vested_tokens(
+            &beneficiary.pubkey(),
+            &mint.pubkey(),
+            &vesting_pda,
+            &treasury,
+        );
+        assert!(send_tx(&mut svm, &beneficiary, ix), "claim_vested_tokens failed");
+
+        let beneficiary_ata = get_ata(&beneficiary.pubkey(), &mint.pubkey());
+        assert_eq!(get_token_balance(&svm, &beneficiary_ata), TOTAL_AMOUNT);
+
+        let employee_pda = get_employee_account_pda(&beneficiary.pubkey(), &vesting_pda);
+        let state = read_employee_account(&svm, &employee_pda);
+        assert_eq!(state.total_withdrawn, TOTAL_AMOUNT);
+    }
+
+    #[test]
+    fn test_claim_tokens_partial_vest() {
+        let (mut svm, owner, beneficiary) = setup();
+        let mint = create_mint(&mut svm, &owner, 6);
+        let vesting_pda = get_vesting_account_pda(COMPANY_NAME);
+        let treasury = get_treasury_pda(COMPANY_NAME, &vesting_pda);
+
+        let ix = ix_create_vesting_account(&owner.pubkey(), &mint.pubkey(), COMPANY_NAME);
+        assert!(send_tx(&mut svm, &owner, ix));
+        mint_to(&mut svm, &owner, &mint.pubkey(), &treasury, TOTAL_AMOUNT);
+
+        // cliff=0, start=0, end=10_000
+        let ix = ix_create_employee_account(
+            &owner.pubkey(),
+            &beneficiary.pubkey(),
+            &vesting_pda,
+            COMPANY_NAME,
+            0,
+            0,
+            10_000,
+            TOTAL_AMOUNT,
+        );
+        assert!(send_tx(&mut svm, &owner, ix));
+
+        set_clock(&mut svm, 5_000); // 50% through vesting
+
+        let ix = ix_claim_vested_tokens(
+            &beneficiary.pubkey(),
+            &mint.pubkey(),
+            &vesting_pda,
+            &treasury,
+        );
+        assert!(send_tx(&mut svm, &beneficiary, ix), "partial claim failed");
+
+        let beneficiary_ata = get_ata(&beneficiary.pubkey(), &mint.pubkey());
+        // 5_000 / 10_000 * 1_000_000 = 500_000
+        assert_eq!(get_token_balance(&svm, &beneficiary_ata), 500_000);
+    }
+
+    #[test]
+    fn test_claim_tokens_before_cliff() {
+        let (mut svm, owner, beneficiary) = setup();
+        let mint = create_mint(&mut svm, &owner, 6);
+        let vesting_pda = get_vesting_account_pda(COMPANY_NAME);
+        let treasury = get_treasury_pda(COMPANY_NAME, &vesting_pda);
+
+        let ix = ix_create_vesting_account(&owner.pubkey(), &mint.pubkey(), COMPANY_NAME);
+        assert!(send_tx(&mut svm, &owner, ix));
+        mint_to(&mut svm, &owner, &mint.pubkey(), &treasury, TOTAL_AMOUNT);
+
+        let ix = ix_create_employee_account(
+            &owner.pubkey(),
+            &beneficiary.pubkey(),
+            &vesting_pda,
+            COMPANY_NAME,
+            1_000,
             5_000, // cliff at 5_000
+            10_000,
+            TOTAL_AMOUNT,
         );
         assert!(send_tx(&mut svm, &owner, ix));
 
         set_clock(&mut svm, 2_000); // before cliff
 
-        let ix = ix_claim_tokens(
+        let ix = ix_claim_vested_tokens(
             &beneficiary.pubkey(),
-            &vesting_pda,
             &mint.pubkey(),
+            &vesting_pda,
             &treasury,
-            COMPANY_NAME,
         );
-        // expect ClaimNotAvailableYet error
-        assert!(!send_tx(&mut svm, &beneficiary, ix), "claim should fail before cliff");
+        assert!(!send_tx(&mut svm, &beneficiary, ix), "expected claim to fail before cliff");
     }
 }
